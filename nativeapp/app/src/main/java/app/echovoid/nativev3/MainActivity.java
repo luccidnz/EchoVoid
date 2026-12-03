@@ -2,6 +2,10 @@ package app.echovoid.nativev3;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.os.SystemClock;
+import android.widget.Switch;
+import android.widget.CheckBox;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -57,13 +61,13 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
     private WordlessGateEngine gateEngine;
     private MediaRecorder recorder;
     private MediaPlayer player;
-    private SessionStore.Session currentSession;
+    private volatile SessionStore.Session currentSession;
 
     private String selectedGateBank = "middle_female_a";
-    private float output = 0.74f;
+    private float output = 0.65f;
     private float gateReverb = 0.28f;
     private float fineTuneSemitones = 0f;
-    private boolean reverbEnabled = true;
+    private boolean reverbEnabled = false;
     private String reverbProfile = "Hall";
 
     private TextView elapsedValue;
@@ -74,12 +78,22 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
     private TextView gatePercentValue;
     private GateScopeView gateScope;
     private SeekBar gateBar;
+    private boolean roomEnabled=true, controlMode=false, requestingMic=false;
+    private String engineError;
+    private long lastDraftAt;
+    private TextView captureValue;
+    private String playingPath;
+    private long lastRoomStart;
+    private final java.util.concurrent.ExecutorService io=java.util.concurrent.Executors.newSingleThreadExecutor();
+    private boolean launching;
+    private Runnable stopFieldMonitor;
+    private long launchToken;
 
     private final Runnable gateUiTick = new Runnable() {
         @Override public void run() {
             if (currentSession == null || gateEngine == null) return;
 
-            long elapsed = Math.max(0, System.currentTimeMillis() - currentSession.startedAt);
+            long elapsed = gateEngine.getRenderedDurationMs();
             long gateMs = gateEngine.getGateOpenDurationMs();
             double bankPos = gateEngine.getBankPositionSeconds();
             double bankDur = gateEngine.getBankDurationSeconds();
@@ -93,12 +107,14 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
                 gateExposureValue.setText(gateMs <= 0 ? "—" : String.format(Locale.US, "%.1f s", gateMs / 1000f));
             }
             if (gateScope != null) {
-                gateScope.update(gate, Math.min(1f, gateEngine.getOutputRms() * 4.5f));
+                gateScope.update(gate, gateEngine.getSignal());
             }
 
             if (statusValue != null) {
-                if (gate < .01f) {
-                    statusValue.setText("BANK RUNNING SILENTLY • move the noise gate when ready");
+                if (engineError != null || !gateEngine.isRunning()) {
+                    statusValue.setText(engineError==null?"ENGINE STOPPED — save investigation":engineError);statusValue.setTextColor(DANGER);
+                } else if (gate < .01f) {
+                    statusValue.setText(controlMode?"NULL CONTROL • NO GENERATED AUDIO":"BANK RUNNING SILENTLY • move the noise gate when ready");
                     statusValue.setTextColor(GREEN);
                 } else if (gateMs > 3000) {
                     statusValue.setText("LONG EXPOSURE — RAW BANK BECOMING AUDIBLE");
@@ -109,7 +125,14 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
                 }
             }
 
-            mainHandler.postDelayed(this, 50);
+            if(captureValue!=null)captureValue.setText((recorder!=null?"ROOM MIC ● "+roomLevel():"ROOM MIC —")+"   /   "+(gateEngine.isCaptureValid()?"INTERNAL WAV ●":"WAV UNAVAILABLE")+"   /   "+gateEngine.getUnderruns()+" UNDERRUNS");
+            if(SystemClock.elapsedRealtime()-lastDraftAt>10000){
+                lastDraftAt=SystemClock.elapsedRealtime();currentSession.durationMs=elapsed;currentSession.incomplete=true;currentSession.audioRoute=gateEngine.getAudioRoute();
+                SessionStore.Session draft=currentSession;
+                // Snapshot performed on main: ledger mutation is synchronized by SessionStore.
+                try{store.save(draft);}catch(Exception ignored){}
+            }
+            mainHandler.postDelayed(this, 80);
         }
     };
 
@@ -118,6 +141,7 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         super.onCreate(savedInstanceState);
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
+        getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         store = new SessionStore(this);
 
         SharedPreferences prefs = getSharedPreferences("ech0void.native", MODE_PRIVATE);
@@ -157,12 +181,13 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
     }
 
     private void showHome() {
+        if(stopFieldMonitor!=null){stopFieldMonitor.run();stopFieldMonitor=null;}
         stopPlayback();
         ScrollView scroll = shell();
         LinearLayout page = page(scroll);
 
-        addKicker(page, "ECH0VOID // HSB-STYLE CORE V4");
-        addTitle(page, "Ask. Open. Listen.");
+        addKicker(page, "TOHUNGA-TECH  /  ECHØVOID  /  GEN V");
+        addTitle(page, "Beyond the noise.");
         TextView sub = body("Continuous hidden bank • fully manual noise gate • native Android • offline");
         sub.setTextColor(VIOLET);
         page.addView(sub);
@@ -171,13 +196,14 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
             "ECH0GATE",
             "A long wordless human bank moves continuously while silent. Slide the noise gate open briefly, then manually slide it closed.",
             GREEN,
-            this::startGateSession
+            () -> startGateSession(false)
         ), marginTop(18));
 
-        page.addView(card(
-            "CORE PROOF MODE",
-            "EchoBox, Field Drift, Signal Scan and sensor-driven tools are deliberately disabled until this manual gate behaves correctly on the physical phone."
-        ), marginTop(12));
+        page.addView(modeCard("NULL / CONTROL", "Record an environmental baseline without exposing the app's voice bank.", VIOLET, () -> startGateSession(true)),marginTop(12));
+        Switch mic=new Switch(this);mic.setText("Record room microphone");mic.setTextColor(TEXT);mic.setChecked(roomEnabled);
+        mic.setOnCheckedChangeListener((b,checked)->roomEnabled=checked);page.addView(mic,marginTop(14));
+        page.addView(body("Local investigations only. Use headphones to reduce acoustic bleed; the room and internal WAV remain separate."));
+
 
         LinearLayout row = horizontal();
         Button vault = secondaryButton("SESSION VAULT");
@@ -186,57 +212,53 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         row.addView(space(dp(10)));
         row.addView(info, weight());
         page.addView(row, marginTop(18));
+        Button banks=secondaryButton("SOURCE BANK LABORATORY");banks.setOnClickListener(v->showBankLab());page.addView(banks,marginTop(10));
+        Button sensors=secondaryButton("ENVIRONMENTAL FIELD MONITOR");sensors.setOnClickListener(v->showFieldMonitor());page.addView(sensors,marginTop(8));
         vault.setOnClickListener(v -> showVault());
         info.setOnClickListener(v -> showInfo());
 
-        TextView tag = small("PURE NATIVE ANDROID V4 • NO EXPO • NO REACT NATIVE", GREEN);
+        TextView tag = small("NATIVE SIGNAL LAB  •  PRIVATE BY DESIGN", GREEN);
         tag.setGravity(Gravity.CENTER);
         page.addView(tag, marginTop(24));
         setContentView(scroll);
     }
 
-    private void startGateSession() {
-        stopPlayback();
-        stopActiveSession(false);
-
-        currentSession = new SessionStore.Session();
-        currentSession.id = "gate-v4-" + System.currentTimeMillis();
-        currentSession.mode = "Ech0Gate V4";
-        currentSession.startedAt = System.currentTimeMillis();
-        currentSession.avgActivity = 0f;
-        currentSession.peakActivity = 0f;
-        currentSession.avgMagneticUt = 0f;
-        ledgerLines.clear();
-
-        showGateTransmission();
-
-        try {
-            gateEngine = new WordlessGateEngine(this, this);
-            if (!"middle_female_a".equals(selectedGateBank)) gateEngine.setBank(selectedGateBank);
-            gateEngine.setOutput(output);
-            gateEngine.setFineTuneSemitones(fineTuneSemitones);
-            gateEngine.setReverbEnabled(reverbEnabled);
-            gateEngine.setReverbProfile(reverbProfile);
-            gateEngine.setReverbAmount(gateReverb);
-
-            File internal = store.internalAudioFile(currentSession.id);
-            currentSession.internalAudioPath = internal.getAbsolutePath();
-            gateEngine.setCaptureFile(internal);
-            gateEngine.start();
-        } catch (Exception e) {
-            gateEngine = null;
-            setStatus("VOICE BANK FAILED TO LOAD", DANGER);
-            Toast.makeText(this, "Gate engine error: " + e.getMessage(), Toast.LENGTH_LONG).show();
-        }
-
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            startRoomRecorder();
-        } else {
-            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MIC_REQUEST);
-        }
-
-        mainHandler.removeCallbacks(gateUiTick);
-        mainHandler.post(gateUiTick);
+    private void startGateSession(boolean control) {
+        if(launching||currentSession!=null)return;
+        stopPlayback();controlMode=control;if(control&&!roomEnabled){Toast.makeText(this,"Enable room microphone for a control recording",Toast.LENGTH_LONG).show();return;}engineError=null;launching=true;
+        final long token=++launchToken;
+        final String selected=selectedGateBank;
+        ScrollView loading=shell();LinearLayout p=page(loading);addKicker(p,"ECHØVOID / SIGNAL INITIALISATION");addTitle(p,"Opening the void…");p.addView(body("Loading the verified human-source bank locally."));
+        setContentView(loading);
+        io.execute(()->{
+            try{
+                WordlessGateEngine engine=new WordlessGateEngine(this,this);
+                if(!"middle_female_a".equals(selected))engine.setBank(selected);
+                runOnUiThread(()->{
+                    if(token!=launchToken||isFinishing()||isDestroyed())return;
+                    launching=false;
+                    currentSession=new SessionStore.Session();
+                    currentSession.id="gate-v5-"+System.currentTimeMillis();
+                    currentSession.mode=control?"Null / Control":"Ech0Gate";
+                    currentSession.startedAt=System.currentTimeMillis();
+                    currentSession.incomplete=true;
+                    ledgerLines.clear();lastDraftAt=0;lastRoomStart=-1;
+                    gateEngine=engine;
+                    engine.setOutput(control?0:output);engine.setFineTuneSemitones(fineTuneSemitones);
+                    engine.setReverbEnabled(!control&&reverbEnabled);engine.setReverbProfile(reverbProfile);engine.setReverbAmount(gateReverb);
+                    File internal=store.internalAudioFile(currentSession.id);currentSession.internalAudioPath=internal.getAbsolutePath();
+                    engine.setCaptureFile(internal);engine.start();currentSession.startedAt=System.currentTimeMillis();
+                    showGateTransmission();
+                    if(!engine.isRunning()){engineError="Failed to start audio. Save or return home.";setStatus(engineError,DANGER);return;}
+                    try{store.save(currentSession);}catch(Exception ignored){}
+                    if(roomEnabled){
+                        if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED)startRoomRecorder();
+                        else{requestingMic=true;requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},MIC_REQUEST);}
+                    }
+                    mainHandler.removeCallbacks(gateUiTick);mainHandler.post(gateUiTick);
+                });
+            }catch(Exception e){runOnUiThread(()->{if(token!=launchToken)return;launching=false;showHome();Toast.makeText(this,"Bank unavailable: "+e.getMessage(),Toast.LENGTH_LONG).show();});}
+        });
     }
 
     private void showGateTransmission() {
@@ -249,7 +271,7 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         page.addView(back);
 
         addKicker(page, "ECH0GATE // MANUAL NOISE GATE");
-        addTitle(page, "Let the bank move underneath.");
+        addTitle(page, controlMode?"Null / Control":"Ech0Gate");
 
         LinearLayout metrics = horizontal();
         elapsedValue = metric(metrics, "ELAPSED", "00:00");
@@ -260,14 +282,71 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         statusValue = text("BANK RUNNING SILENTLY • move the noise gate when ready", 12, GREEN, true);
         statusValue.setPadding(0, dp(14), 0, dp(10));
         page.addView(statusValue);
+        captureValue=small("INITIALISING CAPTURE",MUTED);page.addView(captureValue,marginTop(3));
+        gateScope=new GateScopeView(this);
 
-        page.addView(card(
-            "CORE SIGNAL PATH",
-            "The selected bank is already a finished wordless track: long speech → reverse → ~50% speed → ~2 second pieces → shuffled → rendered. During the session its playhead moves continuously even while the gate is at zero. Opening the gate does not choose or trigger a clip."
-        ));
+        LinearLayout gateCard = vertical();
+        gateCard.setPadding(dp(16), dp(16), dp(16), dp(18));
+        gateCard.setBackground(panelDrawable());
 
+        LinearLayout gateHeader = horizontal();
+        TextView gateTitle = text("NOISE GATE", 15, GREEN, true);
+        gatePercentValue = text("CLOSED", 12, MUTED, true);
+        gatePercentValue.setGravity(Gravity.END);
+        gateHeader.addView(gateTitle, weight());
+        gateHeader.addView(gatePercentValue, wrap());
+        gateCard.addView(gateHeader);
+
+        TextView help = text(
+            "Ask your question, then manually slide the gate right for roughly 1–3 seconds. Slide it back left yourself to close it. Releasing your finger does NOT reset the gate.",
+            12, MUTED, false
+        );
+        help.setPadding(0, dp(8), 0, dp(8));
+        gateCard.addView(help);
+
+        gateBar = new SeekBar(this);
+        gateBar.setMax(100);
+        gateBar.setProgress(0);
+        gateBar.setProgressTintList(android.content.res.ColorStateList.valueOf(GREEN));
+        gateBar.setThumbTintList(android.content.res.ColorStateList.valueOf(GREEN));
+        gateBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                float value = progress / 100f;
+                if (gateEngine != null) gateEngine.setGate(value);
+                if (gatePercentValue != null) {
+                    gatePercentValue.setText(progress <= 0 ? "CLOSED" : progress + "% OPEN");
+                    gatePercentValue.setTextColor(progress <= 0 ? MUTED : GREEN);
+                }
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                // Intentionally empty: the manual gate stays exactly where the user leaves it.
+            }
+        });
+        gateCard.addView(gateBar);
+        gateBar.setEnabled(!controlMode);
+        gateBar.setContentDescription("Manual noise gate percentage");
+
+        Button closeGate = secondaryButton("MANUALLY CLOSE GATE");
+        closeGate.setOnClickListener(v -> gateBar.setProgress(0));
+        gateCard.addView(closeGate, marginTop(8));
+        page.addView(gateCard, marginTop(10));
+        LinearLayout actions=horizontal();
+        Button markNow=secondaryButton("MARK MOMENT"),endNow=dangerButton("END + SAVE");
+        actions.addView(markNow,weight());actions.addView(space(dp(8)));actions.addView(endNow,weight());page.addView(actions,marginTop(10));
+        markNow.setOnClickListener(v->markMoment());endNow.setOnClickListener(v->stopAndSaveSession());
+        if(controlMode)gateCard.setVisibility(View.GONE);
+        page.addView(gateScope,marginTop(10));
+
+        Button advanced=secondaryButton("VOICE BANK + SIGNAL SETTINGS  ▾");
+        page.addView(advanced,marginTop(12));
+        LinearLayout settingsPanel=vertical();
+        settingsPanel.setVisibility(View.GONE);
+        page.addView(settingsPanel);
+        advanced.setOnClickListener(v->{boolean open=settingsPanel.getVisibility()!=View.VISIBLE;settingsPanel.setVisibility(open?View.VISIBLE:View.GONE);advanced.setText(open?"VOICE BANK + SIGNAL SETTINGS  ▴":"VOICE BANK + SIGNAL SETTINGS  ▾");});
+        if(controlMode){advanced.setVisibility(View.GONE);}
         TextView bankHead = sectionLabel("VOICE BANK");
-        page.addView(bankHead, marginTop(16));
+        settingsPanel.addView(bankHead, marginTop(16));
         Spinner bankSpinner = new Spinner(this);
         String[] bankLabels = new String[]{
             "Middle Female A",
@@ -309,17 +388,18 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
                     return;
                 }
                 try {
-                    selectedGateBank = wanted;
                     if (gateEngine != null) gateEngine.setBank(wanted);
+                    selectedGateBank = wanted;
                 } catch (Exception e) {
                     Toast.makeText(MainActivity.this, e.getMessage(), Toast.LENGTH_SHORT).show();
+                    bankSpinner.setSelection(indexOf(bankIds, selectedGateBank));
                 }
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
-        page.addView(bankSpinner);
+        settingsPanel.addView(bankSpinner);
 
-        addFineTuneSlider(page);
+        addFineTuneSlider(settingsPanel);
 
         LinearLayout reverbRow = horizontal();
         Button reverbToggle = secondaryButton(reverbEnabled ? "REVERB: ON" : "REVERB: OFF");
@@ -329,10 +409,10 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
             if (gateEngine != null) gateEngine.setReverbEnabled(reverbEnabled);
         });
         reverbRow.addView(reverbToggle, weight());
-        page.addView(reverbRow, marginTop(12));
+        settingsPanel.addView(reverbRow, marginTop(12));
 
         TextView impulseHead = sectionLabel("REVERB IMPULSE");
-        page.addView(impulseHead, marginTop(10));
+        settingsPanel.addView(impulseHead, marginTop(10));
         Spinner impulseSpinner = new Spinner(this);
         ArrayAdapter<String> impulseAdapter = new ArrayAdapter<>(
             this, android.R.layout.simple_spinner_dropdown_item, SparseImpulseReverb.PROFILES
@@ -346,69 +426,16 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
-        page.addView(impulseSpinner);
+        settingsPanel.addView(impulseSpinner);
 
-        addPercentSlider(page, "REVERB AMOUNT", gateReverb, value -> {
+        addPercentSlider(settingsPanel, "REVERB AMOUNT", gateReverb, value -> {
             gateReverb = value;
             if (gateEngine != null) gateEngine.setReverbAmount(value);
         });
-        addPercentSlider(page, "OUTPUT", output, value -> {
+        addPercentSlider(settingsPanel, "OUTPUT", output, value -> {
             output = value;
             if (gateEngine != null) gateEngine.setOutput(value);
         });
-
-        gateScope = new GateScopeView(this);
-        page.addView(gateScope, marginTop(16));
-
-        LinearLayout gateCard = vertical();
-        gateCard.setPadding(dp(16), dp(16), dp(16), dp(18));
-        gateCard.setBackground(panelDrawable());
-
-        LinearLayout gateHeader = horizontal();
-        TextView gateTitle = text("NOISE GATE", 15, GREEN, true);
-        gatePercentValue = text("CLOSED", 12, MUTED, true);
-        gatePercentValue.setGravity(Gravity.END);
-        gateHeader.addView(gateTitle, weight());
-        gateHeader.addView(gatePercentValue, wrap());
-        gateCard.addView(gateHeader);
-
-        TextView help = text(
-            "Ask your question, then manually slide the gate right for roughly 1–3 seconds. Slide it back left yourself to close it. Releasing your finger does NOT reset the gate.",
-            12, MUTED, false
-        );
-        help.setPadding(0, dp(8), 0, dp(8));
-        gateCard.addView(help);
-
-        gateBar = new SeekBar(this);
-        gateBar.setMax(100);
-        gateBar.setProgress(0);
-        gateBar.setProgressTintList(android.content.res.ColorStateList.valueOf(GREEN));
-        gateBar.setThumbTintList(android.content.res.ColorStateList.valueOf(GREEN));
-        gateBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                float value = progress / 100f;
-                if (gateEngine != null) gateEngine.setGate(value);
-                if (gatePercentValue != null) {
-                    gatePercentValue.setText(progress <= 0 ? "CLOSED" : progress + "% OPEN");
-                    gatePercentValue.setTextColor(progress <= 0 ? MUTED : GREEN);
-                }
-            }
-            @Override public void onStartTrackingTouch(SeekBar seekBar) {}
-            @Override public void onStopTrackingTouch(SeekBar seekBar) {
-                // Intentionally empty: the manual gate stays exactly where the user leaves it.
-            }
-        });
-        gateCard.addView(gateBar);
-
-        Button closeGate = secondaryButton("MANUALLY CLOSE GATE");
-        closeGate.setOnClickListener(v -> gateBar.setProgress(0));
-        gateCard.addView(closeGate, marginTop(8));
-        page.addView(gateCard, marginTop(10));
-
-        page.addView(card(
-            "NO SENSOR INTERFERENCE",
-            "The HSB-style core does not use the magnetometer, accelerometer or random events to select audio, move the bank, or open the gate. Those experiments can return later as separate tools."
-        ), marginTop(10));
 
         TextView ledgerHead = sectionLabel("GATE EXPOSURE LEDGER");
         page.addView(ledgerHead, marginTop(18));
@@ -418,13 +445,6 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         ledgerText.setBackground(panelDrawable());
         page.addView(ledgerText);
 
-        Button mark = secondaryButton("MARK WHAT I HEARD");
-        mark.setOnClickListener(v -> markMoment());
-        page.addView(mark, marginTop(14));
-
-        Button stop = dangerButton("STOP + SAVE SESSION");
-        stop.setOnClickListener(v -> stopAndSaveSession());
-        page.addView(stop, marginTop(10));
         setContentView(scroll);
     }
 
@@ -486,6 +506,10 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         page.addView(wrapBox);
     }
 
+    private String roomLevel(){
+        try{int amplitude=recorder.getMaxAmplitude();return amplitude==0?"":String.format(Locale.US,"%.0f dBFS peak",20*Math.log10(amplitude/32768.0));}catch(Exception e){return "";}
+    }
+
     private void startRoomRecorder() {
         if (currentSession == null || recorder != null) return;
         File out = store.roomAudioFile(currentSession.id);
@@ -500,6 +524,8 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
             recorder.prepare();
             recorder.start();
             currentSession.roomAudioPath = out.getAbsolutePath();
+            lastRoomStart=SystemClock.elapsedRealtime();
+            currentSession.roomOffsetMs=gateEngine==null?-1:Math.max(0,lastRoomStart-gateEngine.getStartElapsed());
         } catch (Exception e) {
             try { if (recorder != null) recorder.release(); } catch (Exception ignored) {}
             recorder = null;
@@ -525,7 +551,7 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
     private void markMoment() {
         if (currentSession == null) return;
         SessionStore.Marker marker = new SessionStore.Marker();
-        marker.offsetMs = Math.max(0, System.currentTimeMillis() - currentSession.startedAt);
+        marker.offsetMs = gateEngine==null?0:gateEngine.getRenderedDurationMs();
         marker.label = "Marked what I heard " + (currentSession.markers.size() + 1);
         currentSession.markers.add(marker);
         Toast.makeText(this, "Marked at " + formatDuration(marker.offsetMs), Toast.LENGTH_SHORT).show();
@@ -560,13 +586,17 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
     private void stopActiveSession(boolean finalize) {
         mainHandler.removeCallbacks(gateUiTick);
         if (gateEngine != null) {
+            if(currentSession!=null)currentSession.audioRoute=gateEngine.getAudioRoute();
             gateEngine.stop();
+            if(currentSession!=null){
+                currentSession.durationMs=gateEngine.getRenderedDurationMs();
+                currentSession.incomplete=engineError!=null||!gateEngine.isCaptureValid();
+                if(!gateEngine.isCaptureValid())currentSession.internalAudioPath=null;
+            }
             gateEngine = null;
         }
         stopRoomRecorder();
-        if (currentSession != null && finalize) {
-            currentSession.durationMs = Math.max(0, System.currentTimeMillis() - currentSession.startedAt);
-        }
+
         currentSession = null;
         gateBar = null;
         gateScope = null;
@@ -595,7 +625,7 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
     @Override
     public void onEngineError(String message) {
         runOnUiThread(() -> {
-            setStatus(message, DANGER);
+            engineError=message;setStatus(message, DANGER);
             Toast.makeText(this, message, Toast.LENGTH_LONG).show();
         });
     }
@@ -611,16 +641,23 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         addKicker(page, "LOCAL SESSION VAULT");
         addTitle(page, "Review the exposure.");
         List<SessionStore.Session> sessions = store.list();
+        EditText search=new EditText(this);search.setSingleLine(true);search.setHint("Search date, title or notes");search.setTextColor(TEXT);search.setHintTextColor(MUTED);search.setBackground(panelDrawable());search.setPadding(dp(12),dp(8),dp(12),dp(8));page.addView(search,marginTop(8));
+        LinearLayout results=vertical();page.addView(results,marginTop(8));
+        java.util.function.Consumer<String> render=query->{
+        results.removeAllViews();
         if (sessions.isEmpty()) {
-            page.addView(card("NO SESSIONS YET", "Run Ech0Gate, manually expose the bank a few times, then stop + save."));
+            results.addView(card("NO SESSIONS YET", "Run Ech0Gate, manually expose the bank a few times, then stop + save."));
         } else {
             for (SessionStore.Session session : sessions) {
+                String needle=query.toLowerCase(Locale.ROOT);
+                String hay=(session.title+" "+session.mode+" "+session.notes+" "+formatDate(session.startedAt)).toLowerCase(Locale.ROOT);
+                if(!hay.contains(needle))continue;
                 LinearLayout box = vertical();
                 box.setPadding(dp(16), dp(15), dp(16), dp(15));
                 box.setBackground(panelDrawable());
-                box.addView(text(session.mode, 17, TEXT, true));
+                box.addView(text((session.favourite?"★  ":"")+(session.title.isEmpty()?session.mode:session.title), 17, TEXT, true));
                 TextView meta = text(
-                    formatDate(session.startedAt) + "  •  " + formatDuration(session.durationMs)
+                    formatDate(session.startedAt) + "  •  " + formatDuration(session.durationMs)+(session.incomplete?"  •  incomplete":"")
                         + "\n" + session.events.size() + " gate exposures  •  " + session.markers.size() + " marks"
                         + "\n" + (hasFile(session.internalAudioPath) ? "internal WAV ✓" : "internal WAV —")
                         + "  •  " + (hasFile(session.roomAudioPath) ? "room mic ✓" : "room mic —"),
@@ -629,9 +666,16 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
                 meta.setPadding(0, dp(6), 0, 0);
                 box.addView(meta);
                 box.setOnClickListener(v -> showSessionDetail(session));
-                page.addView(box, marginTop(10));
+                results.addView(box, marginTop(10));
             }
         }
+        };
+        render.accept("");
+        search.addTextChangedListener(new android.text.TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int st,int count,int after){}
+            public void onTextChanged(CharSequence s,int st,int before,int count){render.accept(s.toString());}
+            public void afterTextChanged(android.text.Editable e){}
+        });
         setContentView(scroll);
     }
 
@@ -644,7 +688,10 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         page.addView(back);
 
         addKicker(page, "SESSION REVIEW // MANUAL GATE");
-        addTitle(page, formatDate(session.startedAt));
+        addTitle(page,session.title.isEmpty()?formatDate(session.startedAt):session.title);
+        if(session.incomplete)page.addView(card("RECOVERED / INCOMPLETE","Some audio or ledger data may be missing. Verify the saved tracks before reviewing."),marginTop(8));
+        LinearLayout titleRow=horizontal();EditText titleEdit=new EditText(this);titleEdit.setSingleLine(true);titleEdit.setHint("Session name");titleEdit.setText(session.title);titleEdit.setTextColor(TEXT);titleEdit.setHintTextColor(MUTED);titleRow.addView(titleEdit,weight());
+        CheckBox fav=new CheckBox(this);fav.setText("Favourite");fav.setTextColor(AMBER);fav.setChecked(session.favourite);titleRow.addView(fav,wrap());page.addView(titleRow,marginTop(8));
         page.addView(card(
             "SESSION SUMMARY",
             "Duration: " + formatDuration(session.durationMs)
@@ -659,41 +706,36 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
             "The internal WAV is the direct Ech0Gate output. The room recording is a separate microphone path and may contain speaker bleed. The ledger records which bank/playhead window was exposed and how the manual gate/reverb were set."
         ), marginTop(10));
 
-        if (hasFile(session.internalAudioPath)) {
-            Button playInternal = primaryButton("PLAY / STOP CLEAN INTERNAL OUTPUT");
-            playInternal.setOnClickListener(v -> toggleAudio(session.internalAudioPath, "clean internal output"));
-            page.addView(playInternal, marginTop(12));
-        }
-        if (hasFile(session.roomAudioPath)) {
-            Button playRoom = secondaryButton("PLAY / STOP ROOM MICROPHONE");
-            playRoom.setOnClickListener(v -> toggleAudio(session.roomAudioPath, "room microphone"));
-            page.addView(playRoom, marginTop(10));
-        }
-
-        if (!session.markers.isEmpty()) {
-            StringBuilder markers = new StringBuilder();
-            for (SessionStore.Marker marker : session.markers) {
-                markers.append(formatDuration(marker.offsetMs)).append("  ").append(marker.label).append("\n");
+        addReviewTrack(page,session.internalAudioPath,"DIRECT GATE OUTPUT",0,session);
+        addReviewTrack(page,session.roomAudioPath,"ROOM MICROPHONE",session.roomOffsetMs,session);
+        if(session.roomOffsetMs>=0)page.addView(body("Estimated room start offset: "+session.roomOffsetMs+" ms. Audio clocks are not sample-synchronised."));
+        if(!session.markers.isEmpty()){
+            page.addView(sectionLabel("MARKED MOMENTS / DIRECT OUTPUT IF AVAILABLE"),marginTop(10));
+            for(SessionStore.Marker marker:session.markers){
+                Button jump=secondaryButton(formatDuration(marker.offsetMs)+"   /   "+marker.label);
+                jump.setOnClickListener(v->{
+                    String path=hasFile(session.internalAudioPath)?session.internalAudioPath:session.roomAudioPath;
+                    if(!hasFile(path))return;
+                    long offset=path.equals(session.roomAudioPath)?Math.max(0,session.roomOffsetMs):0;
+                    playAt(path,Math.max(0,marker.offsetMs-offset),1f);
+                });page.addView(jump,marginTop(5));
             }
-            page.addView(card("MARKED MOMENTS", markers.toString().trim()), marginTop(10));
         }
-
+        Button reveal=secondaryButton("REVEAL SOURCE LEDGER");page.addView(reveal,marginTop(10));
         StringBuilder events = new StringBuilder();
         int max = Math.min(100, session.events.size());
         for (int i = 0; i < max; i++) {
             SessionStore.SourceEvent event = session.events.get(i);
             events.append(formatDuration(event.offsetMs)).append("  ")
                 .append(event.label).append("\n  ")
-                .append(event.sourceId).append("\n  ")
+                .append(event.sourceId).append(event.bankHash==null?"":" / SHA "+event.bankHash.substring(0,Math.min(12,event.bankHash.length()))).append("\n  ")
                 .append(event.effect).append("\n\n");
         }
         if (session.events.size() > max) {
             events.append("… +").append(session.events.size() - max).append(" more events in JSON export");
         }
-        page.addView(card(
-            "GATE EXPOSURE LEDGER",
-            events.length() == 0 ? "No completed gate exposures were logged." : events.toString().trim()
-        ), marginTop(10));
+        View evidenceCard=card("GATE EXPOSURE LEDGER",events.length()==0?"No completed exposures.":events.toString().trim());
+        evidenceCard.setVisibility(View.GONE);page.addView(evidenceCard,marginTop(10));reveal.setOnClickListener(v->{boolean visible=evidenceCard.getVisibility()==View.VISIBLE;evidenceCard.setVisibility(visible?View.GONE:View.VISIBLE);reveal.setText(visible?"REVEAL SOURCE LEDGER":"HIDE SOURCE LEDGER");});
 
         page.addView(sectionLabel("SESSION NOTES"), marginTop(16));
         EditText notes = new EditText(this);
@@ -709,7 +751,7 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
 
         Button saveNotes = secondaryButton("SAVE NOTES");
         saveNotes.setOnClickListener(v -> {
-            session.notes = notes.getText().toString();
+            session.notes = notes.getText().toString();session.title=titleEdit.getText().toString().trim();session.favourite=fav.isChecked();
             try {
                 store.save(session);
                 Toast.makeText(this, "Notes saved", Toast.LENGTH_SHORT).show();
@@ -719,18 +761,76 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         });
         page.addView(saveNotes, marginTop(10));
 
-        Button share = secondaryButton("SHARE JSON EVIDENCE LOG");
-        share.setOnClickListener(v -> shareSessionJson(session));
+        Button share = primaryButton("EXPORT COMPLETE EVIDENCE ZIP");
+        share.setOnClickListener(v -> {
+            session.notes=notes.getText().toString();session.title=titleEdit.getText().toString().trim();session.favourite=fav.isChecked();
+            try{store.save(session);}catch(Exception e){Toast.makeText(this,"Could not save notes",Toast.LENGTH_SHORT).show();return;}
+            share.setEnabled(false);share.setText("PACKAGING EVIDENCE…");
+            io.execute(()->{try{
+                File file=EvidenceExport.create(this,store,session);
+                runOnUiThread(()->{share.setText("EXPORT COMPLETE EVIDENCE ZIP");share.setEnabled(true);if(isDestroyed()||isFinishing())return;
+                    android.net.Uri uri=android.net.Uri.parse("content://"+getPackageName()+".evidence/"+file.getName());
+                    Intent intent=new Intent(Intent.ACTION_SEND);intent.setType("application/zip");intent.putExtra(Intent.EXTRA_STREAM,uri);intent.setClipData(android.content.ClipData.newRawUri("Evidence",uri));intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);startActivity(Intent.createChooser(intent,"Export investigation"));});
+            }catch(Exception e){runOnUiThread(()->{share.setEnabled(true);share.setText("EXPORT COMPLETE EVIDENCE ZIP");Toast.makeText(this,"Export failed: "+e.getMessage(),Toast.LENGTH_LONG).show();});}});
+        });
         page.addView(share, marginTop(10));
 
         Button delete = dangerButton("DELETE LOCAL SESSION");
         delete.setOnClickListener(v -> {
-            stopPlayback();
-            store.delete(session.id);
-            Toast.makeText(this, "Session deleted", Toast.LENGTH_SHORT).show();
-            showVault();
+            new AlertDialog.Builder(this).setTitle("Delete this investigation?").setMessage("Both original recordings and all notes will be deleted. Export first if you want to keep them.").setNegativeButton("Cancel",null).setPositiveButton("Delete",(d,w)->{stopPlayback();store.delete(session.id);showVault();}).show();
         });
         page.addView(delete, marginTop(10));
+        setContentView(scroll);
+    }
+
+    private void showBankLab(){
+        stopPlayback();ScrollView scroll=shell();LinearLayout page=page(scroll);
+        TextView back=small("← HOME",MUTED);back.setOnClickListener(v->showHome());page.addView(back);
+        addKicker(page,"SOURCE LAB / RAW MATERIAL");addTitle(page,"Know the source.");
+        page.addView(body("This is direct audition of the finished speech banks, not an investigation or a detected response. Each individual profile has separate human source material."));
+        String[] ids=new AudioBank(this).realBankIds();
+        String manifest="";
+        try(java.io.InputStream in=getResources().openRawResource(R.raw.bank_manifest)){java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();byte[] buffer=new byte[8192];int n;while((n=in.read(buffer))!=-1)bytes.write(buffer,0,n);manifest=bytes.toString("UTF-8");}catch(Exception ignored){}
+        org.json.JSONArray entries=null;try{entries=new org.json.JSONArray(manifest);}catch(Exception ignored){}
+        for(String id:ids){
+            String label=new AudioBank(this).realBankLabel(id),detail="Finished wordless source stream";
+            if(entries!=null)for(int i=0;i<entries.length();i++){
+                org.json.JSONObject e=entries.optJSONObject(i);
+                if(e!=null&&("bank_"+id).equals(e.optString("resource")))detail=e.optString("reader","Mixed independent readers")+"  /  "+e.optInt("duration_sec",180)+" seconds  /  "+e.optInt("unique_chunk_count")+" unique chunks";
+            }
+            final String bankId=id;LinearLayout b=vertical();b.setBackground(panelDrawable());b.setPadding(dp(14),dp(12),dp(14),dp(12));
+            b.addView(text(label,16,TEXT,true));b.addView(body(detail));
+            Button audition=secondaryButton("AUDITION RAW BANK");audition.setOnClickListener(v->{
+                stopPlayback();int resource=getResources().getIdentifier("bank_"+bankId,"raw",getPackageName());
+                try{player=MediaPlayer.create(this,resource);if(player==null)throw new IllegalStateException("Source unavailable");player.setVolume(.65f,.65f);player.setOnCompletionListener(mp->stopPlayback());player.start();}catch(Exception ex){stopPlayback();Toast.makeText(this,ex.getMessage(),Toast.LENGTH_SHORT).show();}
+            });b.addView(audition);page.addView(b,marginTop(8));
+        }
+        Button stop=secondaryButton("STOP AUDITION");stop.setOnClickListener(v->stopPlayback());page.addView(stop,marginTop(10));setContentView(scroll);
+    }
+
+    private void showFieldMonitor(){
+        stopPlayback();ScrollView scroll=shell();LinearLayout page=page(scroll);
+        TextView back=small("← HOME",MUTED);back.setOnClickListener(v->showHome());page.addView(back);
+        addKicker(page,"SEPARATE MEASUREMENT TOOL");addTitle(page,"Field monitor");
+        page.addView(body("Actual physical sensor measurements only. These never change Ech0Gate's source, playhead or exposure."));
+        android.hardware.SensorManager sm=(android.hardware.SensorManager)getSystemService(SENSOR_SERVICE);
+        TextView mag=text("Magnetometer: unavailable",18,CYAN,true),acc=text("Accelerometer: unavailable",18,VIOLET,true),gyro=text("Gyroscope: unavailable",18,AMBER,true);
+        page.addView(mag,marginTop(18));page.addView(acc,marginTop(16));page.addView(gyro,marginTop(16));
+        android.hardware.SensorEventListener listener=new android.hardware.SensorEventListener(){
+            public void onAccuracyChanged(android.hardware.Sensor sensor,int accuracy){}
+            public void onSensorChanged(android.hardware.SensorEvent e){
+                double v=Math.sqrt(e.values[0]*e.values[0]+e.values[1]*e.values[1]+e.values[2]*e.values[2]);
+                if(e.sensor.getType()==android.hardware.Sensor.TYPE_MAGNETIC_FIELD)mag.setText(String.format(Locale.US,"Magnetic field  %.2f µT",v));
+                else if(e.sensor.getType()==android.hardware.Sensor.TYPE_ACCELEROMETER)acc.setText(String.format(Locale.US,"Acceleration  %.2f m/s²",v));
+                else if(e.sensor.getType()==android.hardware.Sensor.TYPE_GYROSCOPE)gyro.setText(String.format(Locale.US,"Angular speed  %.3f rad/s",v));
+            }
+        };
+        if(sm!=null)stopFieldMonitor=()->sm.unregisterListener(listener);
+        if(sm!=null)page.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){
+            public void onViewAttachedToWindow(View v){for(int type:new int[]{android.hardware.Sensor.TYPE_MAGNETIC_FIELD,android.hardware.Sensor.TYPE_ACCELEROMETER,android.hardware.Sensor.TYPE_GYROSCOPE}){android.hardware.Sensor sensor=sm.getDefaultSensor(type);if(sensor!=null)sm.registerListener(listener,sensor,android.hardware.SensorManager.SENSOR_DELAY_UI);}}
+            public void onViewDetachedFromWindow(View v){sm.unregisterListener(listener);}
+        });
+        page.addView(body("A phone magnetometer measures magnetic flux density, not the entire electromagnetic spectrum. Motion, magnets and electronics can affect readings."));
         setContentView(scroll);
     }
 
@@ -743,7 +843,7 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         page.addView(back);
 
         addKicker(page, "ECH0VOID // CORE TRUTH");
-        addTitle(page, "What V4 actually does");
+        addTitle(page, "The signal methodology");
         page.addView(card(
             "MANUAL CORE",
             "The bank playhead always moves. The noise gate is the only exposure control. Releasing the slider does not close it. Opening the gate does not trigger a fragment, reset the playhead or consult a sensor."
@@ -778,6 +878,39 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         startActivity(Intent.createChooser(intent, "Share Ech0Void session log"));
     }
 
+    private void addReviewTrack(LinearLayout page,String path,String label,long offset,SessionStore.Session session){
+        if(!hasFile(path)){page.addView(card(label,"Recording unavailable"),marginTop(8));return;}
+        LinearLayout box=vertical();box.setPadding(dp(14),dp(12),dp(14),dp(12));box.setBackground(panelDrawable());
+        box.addView(sectionLabel(label));
+        ReviewWaveView overview=path.endsWith(".wav")?new ReviewWaveView(this):null;
+        if(overview!=null){box.addView(overview);io.execute(()->{try{float[] envelope=ReviewWaveView.read(new File(path));runOnUiThread(()->overview.setEnvelope(envelope));}catch(Exception ignored){}});}
+        SeekBar seek=new SeekBar(this);int duration=0;
+        try{android.media.MediaMetadataRetriever meta=new android.media.MediaMetadataRetriever();try{meta.setDataSource(path);duration=Integer.parseInt(meta.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION));}finally{meta.release();}}catch(Exception ignored){}
+        seek.setMax(Math.max(1,duration));seek.setContentDescription("Seek "+label);
+        TextView position=small("00:00 / "+formatDuration(duration),MUTED);box.addView(position);
+        box.addView(seek);
+        LinearLayout buttons=horizontal();Button play=primaryButton("PLAY"),stop=secondaryButton("STOP"),slow=secondaryButton("0.75×");
+        buttons.addView(play,weight());buttons.addView(space(dp(5)));buttons.addView(stop,weight());buttons.addView(space(dp(5)));buttons.addView(slow,weight());box.addView(buttons);
+        final int total=duration;
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            public void onProgressChanged(SeekBar bar,int value,boolean user){position.setText(formatDuration(value)+" / "+formatDuration(total));if(overview!=null)overview.setPosition(value/(float)Math.max(1,total));if(user&&player!=null&&path.equals(playingPath))try{player.seekTo(value);}catch(Exception ignored){}}
+            public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}
+        });
+        play.setOnClickListener(v->playAt(path,seek.getProgress(),1f));
+        slow.setOnClickListener(v->playAt(path,seek.getProgress(),.75f));
+        stop.setOnClickListener(v->stopPlayback());
+        Runnable updater=new Runnable(){public void run(){if(!box.isAttachedToWindow())return;if(player!=null&&path.equals(playingPath))try{seek.setProgress(player.getCurrentPosition());}catch(Exception ignored){}mainHandler.postDelayed(this,200);}};
+        box.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){public void onViewAttachedToWindow(View v){mainHandler.post(updater);}public void onViewDetachedFromWindow(View v){mainHandler.removeCallbacks(updater);}});
+        page.addView(box,marginTop(10));
+    }
+    private void playAt(String path,long ms,float speed){
+        stopPlayback();
+        try{
+            MediaPlayer next=new MediaPlayer();player=next;playingPath=path;next.setDataSource(path);next.prepare();next.seekTo((int)Math.min(Math.max(0,ms),next.getDuration()));
+            next.setOnCompletionListener(mp->{if(player==mp)stopPlayback();});next.setPlaybackParams(next.getPlaybackParams().setSpeed(speed));next.start();
+        }catch(Exception e){stopPlayback();Toast.makeText(this,"Playback failed: "+e.getMessage(),Toast.LENGTH_LONG).show();}
+    }
+
     private void toggleAudio(String path, String label) {
         if (player != null) {
             stopPlayback();
@@ -801,13 +934,14 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         if (player == null) return;
         try { player.stop(); } catch (Exception ignored) {}
         try { player.release(); } catch (Exception ignored) {}
-        player = null;
+        player = null;playingPath=null;
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == MIC_REQUEST && currentSession != null) {
+        if(requestCode==MIC_REQUEST)requestingMic=false;
+        if (requestCode == MIC_REQUEST && currentSession != null && roomEnabled) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 startRoomRecorder();
             } else {
@@ -816,12 +950,25 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         }
     }
 
+    @Override protected void onStop(){
+        super.onStop();
+        if(stopFieldMonitor!=null){stopFieldMonitor.run();stopFieldMonitor=null;showHome();}
+        if(launching){launchToken++;launching=false;showHome();}
+        if(!requestingMic && currentSession!=null)stopAndSaveSession();
+        stopPlayback();
+    }
+    @Override public void onBackPressed(){
+        if(launching){launchToken++;launching=false;showHome();return;}
+        if(currentSession!=null){new AlertDialog.Builder(this).setTitle("End investigation?").setMessage("Save the current recording and exposure ledger.").setPositiveButton("Save",(d,w)->stopAndSaveSession()).setNegativeButton("Keep investigating",null).show();return;}
+        stopPlayback();showHome();
+    }
+
     @Override
     protected void onDestroy() {
         stopPlayback();
         mainHandler.removeCallbacksAndMessages(null);
-        if (gateEngine != null) gateEngine.stop();
-        stopRoomRecorder();
+        if(currentSession!=null)stopAndSaveSession();
+        launchToken++;io.shutdownNow();
         super.onDestroy();
     }
 
@@ -842,6 +989,7 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.setBackgroundColor(BG);
+        scroll.setOnApplyWindowInsetsListener((v,insets)->{v.setPadding(0,insets.getSystemWindowInsetTop(),0,insets.getSystemWindowInsetBottom());return insets;});
         return scroll;
     }
 
@@ -953,8 +1101,7 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
     }
 
     private GradientDrawable panelDrawable() {
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(PANEL);
+        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{0xff101924,0xff090d16});
         bg.setStroke(dp(1), BORDER);
         bg.setCornerRadius(dp(16));
         return bg;
@@ -982,7 +1129,7 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
     }
 
     private static boolean hasFile(String path) {
-        return path != null && new File(path).exists() && new File(path).length() > 0;
+        return path != null && new File(path).exists() && new File(path).length() > 44;
     }
 
     private int dp(int value) {

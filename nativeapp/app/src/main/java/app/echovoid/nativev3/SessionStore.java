@@ -17,6 +17,9 @@ import java.util.List;
 public final class SessionStore {
     public static final class SourceEvent {
         public long offsetMs;
+        public long endMs, startFrame, endFrame;
+        public String bankId, bankHash;
+        public double bankStartSeconds, bankEndSeconds;
         public String sourceId;
         public String family;
         public String label;
@@ -28,6 +31,9 @@ public final class SessionStore {
         JSONObject toJson() throws Exception {
             JSONObject o = new JSONObject();
             o.put("offsetMs", offsetMs);
+            o.put("endMs", endMs); o.put("startFrame", startFrame); o.put("endFrame", endFrame);
+            o.put("bankId", bankId); o.put("bankPcmSha256", bankHash);
+            o.put("bankStartSeconds", bankStartSeconds); o.put("bankEndSeconds", bankEndSeconds);
             o.put("sourceId", sourceId);
             o.put("family", family);
             o.put("label", label);
@@ -45,6 +51,9 @@ public final class SessionStore {
         static SourceEvent fromJson(JSONObject o) {
             SourceEvent e = new SourceEvent();
             e.offsetMs = o.optLong("offsetMs");
+            e.endMs=o.optLong("endMs",e.offsetMs); e.startFrame=o.optLong("startFrame"); e.endFrame=o.optLong("endFrame");
+            e.bankId=o.optString("bankId",null); e.bankHash=o.optString("bankPcmSha256",null);
+            e.bankStartSeconds=o.optDouble("bankStartSeconds",0); e.bankEndSeconds=o.optDouble("bankEndSeconds",0);
             e.sourceId = o.optString("sourceId");
             e.family = o.optString("family");
             e.label = o.optString("label");
@@ -80,6 +89,11 @@ public final class SessionStore {
         public String mode;
         public long startedAt;
         public long durationMs;
+        public long roomOffsetMs = -1;
+        public boolean incomplete;
+        public String audioRoute = "unknown";
+        public boolean favourite;
+        public String title = "";
         // Retained for backwards compatibility with earlier native session files.
         public float avgActivity;
         public float peakActivity;
@@ -92,11 +106,14 @@ public final class SessionStore {
 
         JSONObject toJson() throws Exception {
             JSONObject o = new JSONObject();
-            o.put("schema", "ech0void.native.session.v2");
+            o.put("schema", "ech0void.native.session.v3");
             o.put("id", id);
             o.put("mode", mode);
             o.put("startedAt", startedAt);
             o.put("durationMs", durationMs);
+            o.put("roomOffsetMs",roomOffsetMs);o.put("incomplete",incomplete);o.put("audioRoute",audioRoute);
+            o.put("favourite",favourite);o.put("title",title);
+            o.put("timebase","Internal generated sample clock; room offset is estimated from monotonic start times and is not sample-synchronised.");
             o.put("avgActivity", avgActivity);
             o.put("peakActivity", peakActivity);
             o.put("avgMagneticUt", avgMagneticUt);
@@ -109,7 +126,7 @@ public final class SessionStore {
             );
 
             JSONArray ev = new JSONArray();
-            for (SourceEvent e : events) ev.put(e.toJson());
+            synchronized(events){for (SourceEvent e : events) ev.put(e.toJson());}
             o.put("sourceEvents", ev);
 
             JSONArray mk = new JSONArray();
@@ -124,6 +141,8 @@ public final class SessionStore {
             s.mode = o.optString("mode");
             s.startedAt = o.optLong("startedAt");
             s.durationMs = o.optLong("durationMs");
+            s.roomOffsetMs=o.optLong("roomOffsetMs",-1);s.incomplete=o.optBoolean("incomplete",false);
+            s.audioRoute=o.optString("audioRoute","unknown");s.favourite=o.optBoolean("favourite");s.title=o.optString("title","");
             s.avgActivity = (float) o.optDouble("avgActivity", 0);
             s.peakActivity = (float) o.optDouble("peakActivity", 0);
             s.avgMagneticUt = (float) o.optDouble("avgMagneticUt", 0);
@@ -175,14 +194,15 @@ public final class SessionStore {
         File dir = sessionDir(session.id);
         File file = new File(dir, "session.json");
         byte[] data = session.toJson().toString(2).getBytes(StandardCharsets.UTF_8);
-        try (FileOutputStream out = new FileOutputStream(file)) {
-            out.write(data);
-        }
+        android.util.AtomicFile atomic=new android.util.AtomicFile(file);
+        FileOutputStream out=null;
+        try {out=atomic.startWrite();out.write(data);atomic.finishWrite(out);}
+        catch(Exception e){if(out!=null)atomic.failWrite(out);throw e;}
     }
 
     public Session load(String id) throws Exception {
         File file = new File(new File(root, id), "session.json");
-        byte[] data = readAll(file);
+        byte[] data = new android.util.AtomicFile(file).readFully();
         return Session.fromJson(new JSONObject(new String(data, StandardCharsets.UTF_8)));
     }
 

@@ -1,16 +1,16 @@
-name: Build Ech0Void HSB Core V4 APK
+name: Build Ech0Void Generation V tester
 
 on:
   push:
     branches:
-      - rebuild/ech0void-hsb-core-v4
+      - rebuild/ech0void-generation-5
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  hsb-core-v4:
+  generation-v:
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -36,10 +36,21 @@ jobs:
             sudo apt-get install -y ffmpeg
           fi
 
+      - name: Verify DSP and capture invariants
+        run: bash nativeapp/tests/run.sh
+
       - name: Validate bank builder syntax
         run: python3 -m py_compile nativeapp/tools/build_wordless_banks.py
 
+      - name: Cache rendered engineering-proof source banks
+        id: banks
+        uses: actions/cache@v4
+        with:
+          path: nativeapp/app/src/main/res/raw
+          key: ech0void-wordless-v4-${{ hashFiles('nativeapp/tools/build_wordless_banks.py') }}
+
       - name: Render HSB-style single-speaker banks
+        if: steps.banks.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           python3 nativeapp/tools/build_wordless_banks.py
@@ -87,6 +98,13 @@ jobs:
           if len(manifest) != 8:
               raise SystemExit(f"expected 8 manifest entries, got {len(manifest)}")
           for item in manifest:
+              path = raw / (item["resource"] + ".wav")
+              with wave.open(str(path), "rb") as audio:
+                  pcm_hash = hashlib.sha256(audio.readframes(audio.getnframes())).hexdigest()
+              if item.get("pcm_sha256") != pcm_hash:
+                  raise SystemExit(f"PCM hash mismatch: {item['resource']}")
+              if len(item.get("chunk_sequence", [])) != item["chunks"]:
+                  raise SystemExit(f"missing chunk sequence: {item['resource']}")
               if item["chunks"] < 85:
                   raise SystemExit(f"too few chunks: {item['resource']}")
               if item["unique_chunk_count"] < 85:
@@ -106,16 +124,16 @@ jobs:
 
       - name: Prepare phone APK
         run: |
-          cp nativeapp/app/build/outputs/apk/debug/app-debug.apk Ech0Void-HSB-Core-V4-test.apk
-          ls -lh Ech0Void-HSB-Core-V4-test.apk
-          sha256sum Ech0Void-HSB-Core-V4-test.apk | tee Ech0Void-HSB-Core-V4-test.sha256
+          cp nativeapp/app/build/outputs/apk/debug/app-debug.apk Ech0Void-Generation-V-test.apk
+          ls -lh Ech0Void-Generation-V-test.apk
+          sha256sum Ech0Void-Generation-V-test.apk | tee Ech0Void-Generation-V-test.sha256
 
       - name: Upload phone APK
         uses: actions/upload-artifact@v4
         with:
-          name: Ech0Void-HSB-Core-V4-test
+          name: Ech0Void-Generation-V-test
           path: |
-            Ech0Void-HSB-Core-V4-test.apk
-            Ech0Void-HSB-Core-V4-test.sha256
+            Ech0Void-Generation-V-test.apk
+            Ech0Void-Generation-V-test.sha256
           if-no-files-found: error
           retention-days: 14

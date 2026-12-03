@@ -49,12 +49,19 @@ public final class AudioBank {
         public final String label;
         public final short[] pcm;
         public final int sampleRate;
+        public final String hash;
 
         LongBank(String id, String label, short[] pcm, int sampleRate) {
             this.id = id;
             this.label = label;
             this.pcm = pcm;
             this.sampleRate = sampleRate;
+            try {
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                for(short value: pcm){md.update((byte)value);md.update((byte)(value>>>8));}
+                StringBuilder h=new StringBuilder();for(byte b:md.digest())h.append(String.format(java.util.Locale.ROOT,"%02x",b&255));
+                hash=h.toString();
+            } catch(Exception e){throw new IllegalStateException(e);}
         }
 
         public float durationSeconds() {
@@ -104,7 +111,8 @@ public final class AudioBank {
         else if ("male_b".equals(id)) resId = R.raw.bank_male_b;
         else if ("older_male_a".equals(id)) resId = R.raw.bank_older_male_a;
         else if ("voice_a".equals(id)) resId = R.raw.bank_voice_a;
-        else resId = R.raw.bank_mixed;
+        else if ("mixed".equals(id)) resId = R.raw.bank_mixed;
+        else throw new IllegalArgumentException("Unknown bank: " + id);
 
         Source source = load(r, resId, id, realBankLabel(id));
         return new LongBank(id, realBankLabel(id), source.pcm, source.sampleRate);
@@ -154,7 +162,7 @@ public final class AudioBank {
             String chunk = ascii(bytes, offset, 4);
             int length = littleInt(bytes, offset + 4);
             int data = offset + 8;
-            if (data + length > bytes.length) break;
+            if (length < 0 || length > bytes.length - data) throw new IllegalArgumentException("Invalid WAV chunk length");
             if ("fmt ".equals(chunk) && length >= 16) {
                 int format = littleShort(bytes, data);
                 if (format != 1) throw new IllegalArgumentException("Only PCM WAV supported");

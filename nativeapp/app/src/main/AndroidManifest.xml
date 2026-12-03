@@ -3,9 +3,11 @@
 
     <application
         android:allowBackup="false"
-        android:label="Ech0Void HSB Core V4"
+        android:label="Ech0Void"
+        android:icon="@drawable/ic_void"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
+        <provider android:name=".EvidenceProvider" android:authorities="${applicationId}.evidence" android:exported="false" android:grantUriPermissions="true" />
         <activity
             android:name=".MainActivity"
             android:screenOrientation="portrait"

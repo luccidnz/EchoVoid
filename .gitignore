@@ -1,2 +1,9 @@
 node_modules
 *.log
+
+# Generated native assets and Python caches
+nativeapp/app/src/main/res/raw/
+__pycache__/
+*.pyc
+nativeapp/.gradle/
+nativeapp/app/build/

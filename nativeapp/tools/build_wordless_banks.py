@@ -337,6 +337,8 @@ def write_finished_bank(resource_name, label, chunks, seed, reader, identifier, 
         "unique_chunk_count": len(set(sequence.split("|"))),
         "sequence_sha256": hashlib.sha256(sequence.encode()).hexdigest(),
         "wav_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "pcm_sha256": hashlib.sha256(read_pcm(path).tobytes()).hexdigest(),
+        "chunk_sequence": [f"{x['profile']}:{x['index']}" for x in chosen],
         "processing_order": "raw excerpts concatenated -> reverse -> 50% speed -> 2s chunks -> shuffle -> render",
     }
     print(json.dumps(manifest, indent=2))
@@ -384,6 +386,8 @@ def write_mixed_bank(profile_results):
         "unique_profiles": sorted(set(x["profile"] for x in chosen)),
         "sequence_sha256": hashlib.sha256(sequence.encode()).hexdigest(),
         "wav_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "pcm_sha256": hashlib.sha256(read_pcm(path).tobytes()).hexdigest(),
+        "chunk_sequence": [f"{x['profile']}:{x['index']}" for x in chosen],
         "processing_order": "single-speaker processed pools -> cross-profile shuffle -> render",
     }
     print(json.dumps(manifest, indent=2))

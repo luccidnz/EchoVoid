@@ -4,373 +4,165 @@ import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
-
+import android.os.Process;
 import java.io.File;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/**
- * Ech0Gate HSB-style core.
- *
- * A finished wordless bank advances continuously whether audible or not. The user
- * controls the only exposure gate. Opening the gate never selects a fragment,
- * resets the playhead, reads sensors, or triggers autonomous audio.
- */
+/** Continuous finished human-bank transport. Only the operator controls exposure. */
 public final class WordlessGateEngine {
     public interface Listener {
         void onGateEvent(SessionStore.SourceEvent event);
         void onEngineError(String message);
     }
-
-    private static final int FRAME = 512;
-    private static final float OPEN_THRESHOLD = 0.01f;
-
+    private static final int BLOCK=256;
     private final Context context;
     private final AudioBank bank;
     private final Listener listener;
-    private final AtomicBoolean running = new AtomicBoolean(false);
-    private final Object bankLock = new Object();
-
+    private final AtomicBoolean running=new AtomicBoolean();
+    private final Object lock=new Object();
+    private AudioBank.LongBank activeBank;
+    private ManualGateDsp dsp;
     private AudioTrack track;
     private Thread worker;
-    private AudioBank.LongBank activeBank;
-    private SparseImpulseReverb reverb;
-    private PcmWavWriter captureWriter;
+    private AsyncWavCapture capture;
     private File captureFile;
-
-    private volatile float gateTarget;
-    private volatile float gateCurrent;
-    private volatile float output = 0.74f;
-    private volatile float reverbAmount = 0.28f;
-    private volatile boolean reverbEnabled = true;
-    private volatile float fineTuneSemitones;
-    private volatile String reverbProfile = "Hall";
-    private volatile String bankId = "middle_female_a";
-    private volatile String bankLabel = "Middle Female A";
-    private volatile float outputRms;
-
-    private double bankCursor;
-    private long sessionStartedAtMs;
-    private long gateOpenedAtMs;
-    private double gateOpenedAtCursor;
-    private double gateAccum;
-    private long gateStatSamples;
-    private float gateMax;
-
-    public WordlessGateEngine(Context context, Listener listener) throws Exception {
-        this.context = context.getApplicationContext();
-        this.bank = new AudioBank(context);
-        this.listener = listener;
-        loadBank("middle_female_a");
+    private volatile boolean captureValid;
+    private volatile float gate, output=.65f, fineTune, wetAmount=.25f;
+    private volatile boolean wetEnabled=false;
+    private volatile String profile="Hall";
+    private volatile SignalAnalysis signal;
+    private volatile int underruns;
+    private volatile long openFrame=-1, physicalOpenFrame=-1, renderedFrames;
+    private volatile long startElapsed;
+    private double startCursor, totalGate;
+    private float maxGate;
+    private long gateSamples;
+    private String segmentBank, segmentLabel, segmentHash, segmentProfile;
+    private float segmentFine, segmentWet, segmentOutput;
+    private boolean segmentWetEnabled;
+    public WordlessGateEngine(Context c,Listener l)throws Exception{
+        context=c.getApplicationContext();bank=new AudioBank(context);listener=l;activeBank=bank.loadRealBank(context,"middle_female_a");
     }
-
-    public String[] bankIds() { return bank.realBankIds(); }
-    public String bankLabel(String id) { return bank.realBankLabel(id); }
-    public String getBankId() { return bankId; }
-    public String getBankLabel() { return bankLabel; }
-
-    public boolean isRunning() { return running.get(); }
-    public boolean isGateOpen() { return gateTarget >= OPEN_THRESHOLD; }
-    public float getGate() { return gateTarget; }
-    public float getOutputRms() { return outputRms; }
-
-    public long getGateOpenDurationMs() {
-        long opened = gateOpenedAtMs;
-        return opened <= 0 ? 0 : Math.max(0, System.currentTimeMillis() - opened);
+    public String[] bankIds(){return bank.realBankIds();}
+    public String bankLabel(String id){return bank.realBankLabel(id);}
+    public String getBankId(){synchronized(lock){return activeBank.id;}}
+    public String getBankLabel(){synchronized(lock){return activeBank.label;}}
+    public boolean isRunning(){return running.get();}
+    public boolean isGateOpen(){return gate>0;}
+    public float getGate(){return gate;}
+    public float getOutputRms(){SignalAnalysis s=signal;return s==null?0:s.rms;}
+    public SignalAnalysis getSignal(){return signal;}
+    public int getUnderruns(){return underruns;}
+    public String getAudioRoute(){
+        AudioTrack t=track;if(t==null)return "unavailable";
+        try{android.media.AudioDeviceInfo d=t.getRoutedDevice();return d==null?"unknown":d.getProductName()+" (type "+d.getType()+")";}catch(Exception e){return "unknown";}
     }
-
-    public double getBankPositionSeconds() {
-        synchronized (bankLock) {
-            if (activeBank == null || activeBank.sampleRate <= 0) return 0.0;
-            return bankCursor / activeBank.sampleRate;
+    public long getGateOpenDurationMs(){long start=physicalOpenFrame;return start<0?0:Math.max(0,(renderedFrames-start)*1000/activeBank.sampleRate);}
+    public double getBankPositionSeconds(){synchronized(lock){return dsp==null?0:dsp.positionSeconds();}}
+    public double getBankDurationSeconds(){synchronized(lock){return activeBank.durationSeconds();}}
+    public long getRenderedDurationMs(){return renderedFrames*1000/activeBank.sampleRate;}
+    public long getStartElapsed(){return startElapsed;}
+    public boolean isCaptureValid(){return captureValid;}
+    public void setBank(String id)throws Exception{
+        if(id==null||id.equals(getBankId()))return;
+        if(isGateOpen())throw new IllegalStateException("Close the noise gate before changing voice bank.");
+        AudioBank.LongBank next=bank.loadRealBank(context,id);
+        synchronized(lock){
+            if(gate>0)throw new IllegalStateException("Close the noise gate before changing voice bank.");
+            endWindow();
+            if(next.sampleRate!=activeBank.sampleRate)throw new IllegalStateException("Bank sample rate mismatch");
+            activeBank=next;if(dsp!=null)dsp.bank(next.pcm);
         }
     }
-
-    public double getBankDurationSeconds() {
-        synchronized (bankLock) {
-            return activeBank == null ? 0.0 : activeBank.durationSeconds();
+    public void setCaptureFile(File file){captureFile=file;}
+    public void setGate(float value){gate=unit(value);}
+    public void setOutput(float value){output=unit(value);}
+    public void setFineTuneSemitones(float value){fineTune=Math.max(-6,Math.min(6,value));}
+    public float getFineTuneSemitones(){return fineTune;}
+    public void setReverbEnabled(boolean value){wetEnabled=value;}
+    public boolean isReverbEnabled(){return wetEnabled;}
+    public void setReverbAmount(float value){wetAmount=unit(value);}
+    public float getReverbAmount(){return wetAmount;}
+    public void setReverbProfile(String value){profile=value==null?"Hall":value;}
+    public String getReverbProfile(){return profile;}
+    public void start(){
+        if(!running.compareAndSet(false,true))return;
+        try{
+            int rate=activeBank.sampleRate;
+            dsp=new ManualGateDsp(rate,activeBank.pcm);gate=0;openFrame=-1;physicalOpenFrame=-1;renderedFrames=0;signal=null;captureValid=false;
+            if(captureFile!=null){capture=new AsyncWavCapture(captureFile,rate,BLOCK);captureValid=true;}
+            int min=AudioTrack.getMinBufferSize(rate,AudioFormat.CHANNEL_OUT_MONO,AudioFormat.ENCODING_PCM_16BIT);
+            if(min<=0)throw new IllegalStateException("Unsupported audio format");
+            track=new AudioTrack.Builder()
+                .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioFormat(new AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+                .setTransferMode(AudioTrack.MODE_STREAM).setBufferSizeInBytes(Math.max(min,BLOCK*6)).build();
+            if(track.getState()!=AudioTrack.STATE_INITIALIZED)throw new IllegalStateException("AudioTrack not initialised");
+            track.play(); startElapsed=android.os.SystemClock.elapsedRealtime();
+            worker=new Thread(this::renderLoop,"Ech0VoidAudio");worker.start();
+        }catch(Exception e){stop();error("Could not start audio: "+e.getMessage());}
+    }
+    public void stop(){
+        gate=0;running.set(false);
+        if(track!=null)try{track.pause();}catch(Exception ignored){}
+        if(worker!=null&&worker!=Thread.currentThread()){
+            try{worker.join(2000);}catch(InterruptedException e){Thread.currentThread().interrupt();}
+            if(worker.isAlive()){captureValid=false;error("Audio stop timeout");return;}
         }
+        worker=null;
+        synchronized(lock){endWindow();}
+        if(track!=null){try{track.flush();track.release();}catch(Exception ignored){}track=null;}
+        if(capture!=null){captureValid=capture.finish()&&captureValid;capture=null;}
     }
-
-    public void setBank(String id) throws Exception {
-        if (id == null || id.equals(bankId)) return;
-        if (isGateOpen()) throw new IllegalStateException("Close the noise gate before changing voice bank.");
-        loadBank(id);
-    }
-
-    public void setCaptureFile(File captureFile) {
-        this.captureFile = captureFile;
-    }
-
-    public void setGate(float amount) {
-        float next = clamp01(amount);
-        float previous = gateTarget;
-        gateTarget = next;
-
-        boolean opening = previous < OPEN_THRESHOLD && next >= OPEN_THRESHOLD;
-        boolean closing = previous >= OPEN_THRESHOLD && next < OPEN_THRESHOLD;
-        if (opening) beginGateWindow();
-        else if (closing) emitGateWindow();
-    }
-
-    public void setOutput(float value) { output = clamp01(value); }
-
-    public void setFineTuneSemitones(float semitones) {
-        fineTuneSemitones = Math.max(-6f, Math.min(6f, semitones));
-    }
-
-    public float getFineTuneSemitones() { return fineTuneSemitones; }
-
-    public void setReverbEnabled(boolean enabled) {
-        reverbEnabled = enabled;
-        if (reverb != null) reverb.setEnabled(enabled);
-    }
-
-    public boolean isReverbEnabled() { return reverbEnabled; }
-
-    public void setReverbAmount(float value) {
-        reverbAmount = clamp01(value);
-        if (reverb != null) reverb.setAmount(reverbAmount);
-    }
-
-    public float getReverbAmount() { return reverbAmount; }
-
-    public void setReverbProfile(String profile) {
-        reverbProfile = profile == null ? "Hall" : profile;
-        if (reverb != null) reverb.setProfile(reverbProfile);
-    }
-
-    public String getReverbProfile() { return reverbProfile; }
-
-    public void start() {
-        if (activeBank == null || activeBank.pcm.length == 0) {
-            error("Wordless voice bank is unavailable.");
-            return;
-        }
-        if (!running.compareAndSet(false, true)) return;
-
-        sessionStartedAtMs = System.currentTimeMillis();
-        gateTarget = 0f;
-        gateCurrent = 0f;
-        gateOpenedAtMs = 0;
-        outputRms = 0f;
-
-        int sampleRate = activeBank.sampleRate;
-        reverb = new SparseImpulseReverb(sampleRate);
-        reverb.setProfile(reverbProfile);
-        reverb.setAmount(reverbAmount);
-        reverb.setEnabled(reverbEnabled);
-
-        if (captureFile != null) {
-            try {
-                captureWriter = new PcmWavWriter(captureFile, sampleRate);
-            } catch (Exception e) {
-                captureWriter = null;
-                error("Internal gate recording unavailable: " + e.getMessage());
-            }
-        }
-
-        int minBuffer = AudioTrack.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        );
-        int bufferSize = Math.max(minBuffer, FRAME * 8);
-
-        try {
-            track = new AudioTrack.Builder()
-                .setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build())
-                .setAudioFormat(new AudioFormat.Builder()
-                    .setSampleRate(sampleRate)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build())
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(bufferSize)
-                .build();
-            track.play();
-        } catch (Exception e) {
-            running.set(false);
-            closeWriter();
-            error("Gate audio output failed: " + e.getMessage());
-            return;
-        }
-
-        worker = new Thread(this::renderLoop, "Ech0VoidManualNoiseGate");
-        worker.setPriority(Thread.MAX_PRIORITY);
-        worker.start();
-    }
-
-    public void stop() {
-        if (gateTarget >= OPEN_THRESHOLD) {
-            gateTarget = 0f;
-            emitGateWindow();
-        }
-        running.set(false);
-        if (worker != null) {
-            try { worker.join(1200); } catch (InterruptedException ignored) {}
-            worker = null;
-        }
-        if (track != null) {
-            try { track.pause(); } catch (Exception ignored) {}
-            try { track.flush(); } catch (Exception ignored) {}
-            try { track.stop(); } catch (Exception ignored) {}
-            try { track.release(); } catch (Exception ignored) {}
-            track = null;
-        }
-        closeWriter();
-    }
-
-    private void renderLoop() {
-        short[] pcm = new short[FRAME];
-
-        while (running.get()) {
-            try {
-                double blockEnergy = 0.0;
-                float playbackStep = (float) Math.pow(2.0, fineTuneSemitones / 12.0);
-
-                for (int i = 0; i < FRAME; i++) {
-                    double raw = readBankSample(playbackStep);
-
-                    // Very fast smoothing only prevents zipper/click artefacts. The slider
-                    // itself remains the continuous authority over audible gain.
-                    gateCurrent += (gateTarget - gateCurrent) * 0.16f;
-                    double dry = raw * gateCurrent;
-                    double wet = reverb == null ? 0.0 : reverb.process(dry);
-                    double mix = dry + wet * reverbAmount * (reverbEnabled ? 0.68 : 0.0);
-                    mix *= output;
-                    mix = Math.max(-1.0, Math.min(1.0, mix));
-
-                    if (gateOpenedAtMs > 0) {
-                        gateAccum += gateCurrent;
-                        gateStatSamples++;
-                        gateMax = Math.max(gateMax, gateCurrent);
-                    }
-
-                    blockEnergy += mix * mix;
-                    pcm[i] = (short) Math.round(mix * 32767.0);
+    private void renderLoop(){
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
+        short[] pcm=new short[BLOCK]; int blocks=0;
+        try{
+            while(running.get()){
+                synchronized(lock){
+                    float g=gate, f=fineTune, o=output,w=wetAmount;boolean wet=wetEnabled;String p=profile;
+                    if(g==0)physicalOpenFrame=-1;else if(physicalOpenFrame<0)physicalOpenFrame=dsp.frames();
+                    if(openFrame>=0&&(g==0||f!=segmentFine||o!=segmentOutput||w!=segmentWet||wet!=segmentWetEnabled||!p.equals(segmentProfile)))endWindow();
+                    if(g>0&&openFrame<0)beginWindow(f,o,w,wet,p);
+                    dsp.configureReverb(wet,p,w);dsp.render(pcm,g,o,f);
+                    if(openFrame>=0){totalGate+=g*BLOCK;gateSamples+=BLOCK;maxGate=Math.max(maxGate,g);}
+                    renderedFrames=dsp.frames();
                 }
-
-                outputRms = (float) Math.sqrt(blockEnergy / FRAME);
-
-                if (track != null) {
-                    int wrote = track.write(pcm, 0, pcm.length, AudioTrack.WRITE_BLOCKING);
-                    if (wrote < 0) throw new IllegalStateException("Audio write error " + wrote);
+                int offset=0;
+                while(offset<pcm.length&&running.get()){
+                    int n=track.write(pcm,offset,pcm.length-offset,AudioTrack.WRITE_BLOCKING);
+                    if(n<0)throw new IllegalStateException("Audio write "+n);
+                    if(n==0){Thread.yield();continue;}offset+=n;
                 }
-                if (captureWriter != null) captureWriter.write(pcm, pcm.length);
-            } catch (Throwable t) {
-                running.set(false);
-                error("Manual gate stopped: " + t.getMessage());
+                if(offset==pcm.length&&capture!=null&&captureValid&&!capture.offer(pcm)){
+                    captureValid=false;error("Internal WAV capture could not keep up; recording flagged incomplete");
+                }
+                if(++blocks%4==0){signal=SignalAnalysis.of(pcm,activeBank.sampleRate);underruns=track.getUnderrunCount();}
             }
-        }
+        }catch(Throwable t){running.set(false);captureValid=false;error("Audio stopped: "+t.getMessage());}
+        finally{synchronized(lock){endWindow();}}
     }
-
-    private double readBankSample(float playbackStep) {
-        synchronized (bankLock) {
-            if (activeBank == null || activeBank.pcm.length == 0) return 0.0;
-            int length = activeBank.pcm.length;
-            int i0 = (int) bankCursor;
-            int i1 = i0 + 1;
-            if (i1 >= length) i1 = 0;
-            double frac = bankCursor - i0;
-            double a = activeBank.pcm[i0] / 32768.0;
-            double b = activeBank.pcm[i1] / 32768.0;
-            double value = a + (b - a) * frac;
-
-            // Crucial HSB-style behaviour: the playhead advances regardless of gate level.
-            bankCursor += playbackStep;
-            while (bankCursor >= length) bankCursor -= length;
-            return value;
-        }
+    private void beginWindow(float f,float o,float w,boolean wet,String p){
+        openFrame=dsp.frames();startCursor=dsp.positionSeconds();totalGate=0;gateSamples=0;maxGate=0;
+        segmentBank=activeBank.id;segmentLabel=activeBank.label;segmentHash=activeBank.hash;
+        segmentFine=f;segmentOutput=o;segmentWet=w;segmentWetEnabled=wet;segmentProfile=p;
     }
-
-    private void loadBank(String id) throws Exception {
-        AudioBank.LongBank next = bank.loadRealBank(context, id);
-        synchronized (bankLock) {
-            activeBank = next;
-            bankId = next.id;
-            bankLabel = next.label;
-            bankCursor = 0.0;
-            if (reverb != null) reverb.setSampleRate(next.sampleRate);
-        }
+    private void endWindow(){
+        if(openFrame<0||dsp==null)return;
+        long start=openFrame,end=dsp.frames();openFrame=-1;
+        if(end<=start||listener==null)return;
+        SessionStore.SourceEvent e=new SessionStore.SourceEvent();
+        e.offsetMs=start*1000/activeBank.sampleRate;e.endMs=end*1000/activeBank.sampleRate;
+        e.startFrame=start;e.endFrame=end;e.bankHash=segmentHash;e.bankId=segmentBank;
+        e.bankStartSeconds=startCursor;e.bankEndSeconds=dsp.positionSeconds();
+        e.sourceId=String.format(Locale.US,"bank:%s@%.3fs->%.3fs",segmentBank,startCursor,e.bankEndSeconds);
+        e.family="wordless-human-bank";e.label=segmentLabel+" manual exposure";
+        float avg=gateSamples==0?0:(float)(totalGate/gateSamples);
+        e.effect=String.format(Locale.US,"%.2fs / avg %.0f%% / peak %.0f%% / fine %+.1f st / reverb %s %s %.0f%%", (e.endMs-e.offsetMs)/1000.0,avg*100,maxGate*100,segmentFine,segmentWetEnabled?"ON":"OFF",segmentProfile,segmentWet*100);
+        e.rate=(float)Math.pow(2,segmentFine/12.0);e.volume=avg*segmentOutput;e.sensorInfluence=0;
+        listener.onGateEvent(e);
     }
-
-    private void beginGateWindow() {
-        gateOpenedAtMs = System.currentTimeMillis();
-        synchronized (bankLock) {
-            gateOpenedAtCursor = bankCursor;
-        }
-        gateAccum = 0.0;
-        gateStatSamples = 0;
-        gateMax = 0f;
-    }
-
-    private void emitGateWindow() {
-        long opened = gateOpenedAtMs;
-        if (opened <= 0) return;
-        long now = System.currentTimeMillis();
-        long duration = Math.max(1, now - opened);
-        gateOpenedAtMs = 0;
-
-        if (listener == null) return;
-
-        double startCursor;
-        double endCursor;
-        float bankSeconds;
-        int sampleRate;
-        synchronized (bankLock) {
-            startCursor = gateOpenedAtCursor;
-            endCursor = bankCursor;
-            bankSeconds = activeBank == null ? 0f : activeBank.durationSeconds();
-            sampleRate = activeBank == null ? 1 : activeBank.sampleRate;
-        }
-
-        float avgGate = gateStatSamples <= 0 ? 0f : (float) (gateAccum / gateStatSamples);
-        float step = (float) Math.pow(2.0, fineTuneSemitones / 12.0);
-
-        SessionStore.SourceEvent event = new SessionStore.SourceEvent();
-        event.offsetMs = Math.max(0, opened - sessionStartedAtMs);
-        event.sourceId = String.format(
-            Locale.US,
-            "bank:%s@%.2fs->%.2fs/%.0fs",
-            bankId,
-            startCursor / sampleRate,
-            endCursor / sampleRate,
-            bankSeconds
-        );
-        event.family = "wordless-human-bank";
-        event.label = bankLabel + " noise-gate exposure";
-        event.effect = String.format(
-            Locale.US,
-            "manual %.2fs / avg gate %.0f%% / max %.0f%% / fine %+1.1f st / reverb %s %s %.0f%%",
-            duration / 1000.0,
-            avgGate * 100f,
-            gateMax * 100f,
-            fineTuneSemitones,
-            reverbEnabled ? "ON" : "OFF",
-            reverbProfile,
-            reverbAmount * 100f
-        );
-        event.rate = step;
-        event.volume = avgGate * output;
-        event.sensorInfluence = 0f;
-        listener.onGateEvent(event);
-    }
-
-    private void closeWriter() {
-        if (captureWriter == null) return;
-        try { captureWriter.close(); } catch (Exception ignored) {}
-        captureWriter = null;
-    }
-
-    private void error(String message) {
-        if (listener != null) listener.onEngineError(message);
-    }
-
-    private static float clamp01(float value) {
-        return Math.max(0f, Math.min(1f, value));
-    }
+    private void error(String message){if(listener!=null)listener.onEngineError(message);}
+    private static float unit(float v){return Float.isFinite(v)?Math.max(0,Math.min(1,v)):0;}
 }
