@@ -114,7 +114,7 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
                 if (engineError != null || !gateEngine.isRunning()) {
                     statusValue.setText(engineError==null?"ENGINE STOPPED — save investigation":engineError);statusValue.setTextColor(DANGER);
                 } else if (gate < .01f) {
-                    statusValue.setText(controlMode?"NULL CONTROL • NO GENERATED AUDIO":"BANK RUNNING SILENTLY • move the noise gate when ready");
+                    statusValue.setText(controlMode?"NULL CONTROL • NO GENERATED AUDIO":gateEngine.getBankLabel()+"  •  GATE CLOSED");
                     statusValue.setTextColor(GREEN);
                 } else if (gateMs > 3000) {
                     statusValue.setText("LONG EXPOSURE — RAW BANK BECOMING AUDIBLE");
@@ -145,6 +145,13 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         store = new SessionStore(this);
 
         SharedPreferences prefs = getSharedPreferences("ech0void.native", MODE_PRIVATE);
+        selectedGateBank=prefs.getString("bank",selectedGateBank);
+        fineTuneSemitones=prefs.getFloat("fine",fineTuneSemitones);
+        gateReverb=prefs.getFloat("wet",gateReverb);
+        reverbEnabled=prefs.getBoolean("reverb",false);
+        reverbProfile=prefs.getString("profile",reverbProfile);
+        roomEnabled=prefs.getBoolean("room",true);
+        output=Math.min(.65f,prefs.getFloat("output",output));
         if (prefs.getBoolean("hsb.core.v4.intro", false)) showHome();
         else showWelcome();
     }
@@ -382,18 +389,31 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
                     selectedGateBank = wanted;
                     return;
                 }
+                if(wanted.equals(selectedGateBank))return;
                 if (gateEngine != null && gateEngine.isGateOpen()) {
                     Toast.makeText(MainActivity.this, "Close the noise gate before changing banks", Toast.LENGTH_SHORT).show();
                     bankSpinner.setSelection(indexOf(bankIds, selectedGateBank));
                     return;
                 }
-                try {
-                    if (gateEngine != null) gateEngine.setBank(wanted);
-                    selectedGateBank = wanted;
-                } catch (Exception e) {
-                    Toast.makeText(MainActivity.this, e.getMessage(), Toast.LENGTH_SHORT).show();
-                    bankSpinner.setSelection(indexOf(bankIds, selectedGateBank));
-                }
+                WordlessGateEngine engine=gateEngine;
+                if(engine==null)return;
+                bankSpinner.setEnabled(false);
+                gateBar.setEnabled(false);
+                gatePercentValue.setText("LOADING BANK…");
+                io.execute(()->{
+                    String failure=null;
+                    try{engine.setBank(wanted);}catch(Exception e){failure=e.getMessage()==null?"Bank unavailable":e.getMessage();}
+                    final String error=failure;
+                    runOnUiThread(()->{
+                        if(gateEngine!=engine||gateBar==null)return;
+                        selectedGateBank=engine.getBankId();
+                        bankSpinner.setSelection(indexOf(bankIds,selectedGateBank));
+                        bankSpinner.setEnabled(true);
+                        gateBar.setEnabled(!controlMode);
+                        gatePercentValue.setText("CLOSED");
+                        if(error!=null)Toast.makeText(MainActivity.this,error,Toast.LENGTH_LONG).show();
+                    });
+                });
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
@@ -565,6 +585,11 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
         if (gateBar != null && gateBar.getProgress() > 0) gateBar.setProgress(0);
 
         SessionStore.Session finished = currentSession;
+        getSharedPreferences("ech0void.native",MODE_PRIVATE).edit()
+            .putString("bank",selectedGateBank).putFloat("fine",fineTuneSemitones)
+            .putFloat("wet",gateReverb).putBoolean("reverb",reverbEnabled)
+            .putString("profile",reverbProfile).putBoolean("room",roomEnabled)
+            .putFloat("output",output).apply();
         stopActiveSession(true);
 
         if (finished.internalAudioPath != null && !hasFile(finished.internalAudioPath)) {
@@ -706,19 +731,29 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
             "The internal WAV is the direct Ech0Gate output. The room recording is a separate microphone path and may contain speaker bleed. The ledger records which bank/playhead window was exposed and how the manual gate/reverb were set."
         ), marginTop(10));
 
-        addReviewTrack(page,session.internalAudioPath,"DIRECT GATE OUTPUT",0,session);
+        if(!"Null / Control".equals(session.mode))addReviewTrack(page,session.internalAudioPath,"DIRECT GATE OUTPUT",0,session);
         addReviewTrack(page,session.roomAudioPath,"ROOM MICROPHONE",session.roomOffsetMs,session);
         if(session.roomOffsetMs>=0)page.addView(body("Estimated room start offset: "+session.roomOffsetMs+" ms. Audio clocks are not sample-synchronised."));
         if(!session.markers.isEmpty()){
-            page.addView(sectionLabel("MARKED MOMENTS / DIRECT OUTPUT IF AVAILABLE"),marginTop(10));
+            page.addView(sectionLabel("MARKED MOMENTS"),marginTop(14));
+            page.addView(body("Listen from 3 seconds before each mark. Room timing is approximate."));
             for(SessionStore.Marker marker:session.markers){
-                Button jump=secondaryButton(formatDuration(marker.offsetMs)+"   /   "+marker.label);
-                jump.setOnClickListener(v->{
-                    String path=hasFile(session.internalAudioPath)?session.internalAudioPath:session.roomAudioPath;
-                    if(!hasFile(path))return;
-                    long offset=path.equals(session.roomAudioPath)?Math.max(0,session.roomOffsetMs):0;
-                    playAt(path,Math.max(0,marker.offsetMs-offset),1f);
-                });page.addView(jump,marginTop(5));
+                page.addView(text(formatDuration(marker.offsetMs)+"   /   "+marker.label,13,AMBER,true),marginTop(10));
+                LinearLayout row=horizontal();
+                if(hasFile(session.roomAudioPath)){
+                    long roomTime=marker.offsetMs-Math.max(0,session.roomOffsetMs);
+                    Button room=secondaryButton(roomTime<0?"BEFORE MIC":"▶ ROOM");
+                    room.setEnabled(roomTime>=0);
+                    room.setOnClickListener(v->playAt(session.roomAudioPath,Math.max(0,roomTime-3000),1f));
+                    row.addView(room,weight());
+                }
+                if(hasFile(session.internalAudioPath)&&!"Null / Control".equals(session.mode)){
+                    Button direct=secondaryButton("▶ GATE");
+                    direct.setOnClickListener(v->playAt(session.internalAudioPath,Math.max(0,marker.offsetMs-3000),1f));
+                    row.addView(direct,weight());
+                }
+                if(row.getChildCount()==0)row.addView(body("No playable recording for this mark."));
+                page.addView(row,marginTop(5));
             }
         }
         Button reveal=secondaryButton("REVEAL SOURCE LEDGER");page.addView(reveal,marginTop(10));
@@ -906,7 +941,9 @@ public final class MainActivity extends Activity implements WordlessGateEngine.L
     private void playAt(String path,long ms,float speed){
         stopPlayback();
         try{
-            MediaPlayer next=new MediaPlayer();player=next;playingPath=path;next.setDataSource(path);next.prepare();next.seekTo((int)Math.min(Math.max(0,ms),next.getDuration()));
+            MediaPlayer next=new MediaPlayer();player=next;playingPath=path;next.setDataSource(path);next.prepare();long at=Math.min(Math.max(0,ms),next.getDuration());
+            if(android.os.Build.VERSION.SDK_INT>=26)next.seekTo(at,MediaPlayer.SEEK_CLOSEST);
+            else next.seekTo((int)at);
             next.setOnCompletionListener(mp->{if(player==mp)stopPlayback();});next.setPlaybackParams(next.getPlaybackParams().setSpeed(speed));next.start();
         }catch(Exception e){stopPlayback();Toast.makeText(this,"Playback failed: "+e.getMessage(),Toast.LENGTH_LONG).show();}
     }

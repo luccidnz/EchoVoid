@@ -3,7 +3,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="Ech0Void"
+        android:label="Ech0Void V • Preview"
         android:icon="@drawable/ic_void"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
